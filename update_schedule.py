@@ -1,177 +1,136 @@
-// Расписание группы ЭС-41 для Scriptable (iOS)
-// Замените <ваш-логин> и <ваш-репозиторий> на ваши данные GitHub Pages:
-const SCHEDULE_URL = "https://<ваш-логин>.github.io/<ваш-репозиторий>/es41_schedule.json";
-const CACHE_FILE = "es41_schedule_cache.json";
+from datetime import datetime
+from io import BytesIO
+import json
+import re
+from urllib.parse import urlencode
+import pandas as pd
+import requests
 
-const FALLBACK_DATA = {
-  title: "04.12.2026 (пятница) · Неделя 2",
-  group: "ЭС-41",
-  source_file: "04.12.xlsx",
-  updated_at: "кэш по умолчанию",
-  lessons: [
-    { pair: 1, subject: "Окно / нет пары", room: "", teacher: "" },
-    { pair: 2, subject: "Окно / нет пары", room: "", teacher: "" },
-    { pair: 3, subject: "Тех.диагностика и ремонт эл.оборудования", room: "2.208", teacher: "Дилигенская Н.М." },
-    { pair: 4, subject: "Тех.диагностика и ремонт эл.оборудования", room: "2.208", teacher: "Дилигенская Н.М." },
-    { pair: 5, subject: "Основы экономики", room: "5.104", teacher: "Баскакова Л.Н." },
-    { pair: 6, subject: "Основы экономики", room: "5.104", teacher: "Баскакова Л.Н." }
-  ]
-};
+PUBLIC_URL = "https://disk.yandex.ru/d/FGGVoohwo53WCg"
+API_RESOURCES = "https://cloud-api.yandex.net/v1/disk/public/resources"
+API_DOWNLOAD = "https://cloud-api.yandex.net/v1/disk/public/resources/download"
+GROUP_NAME = "ЭС-41"
 
-function getCachePath() {
-  const fm = FileManager.iCloud();
-  return fm.joinPath(fm.documentsDirectory(), CACHE_FILE);
-}
 
-function readCache() {
-  const fm = FileManager.iCloud();
-  const path = getCachePath();
-  if (fm.fileExists(path)) {
-    try {
-      return JSON.parse(fm.readString(path));
-    } catch (e) {
-      return null;
-    }
-  }
-  return null;
-}
+def extract_date_key(name: str) -> datetime:
+    """Извлекает дату вида ДД.ММ или ДД.ММ.ГГГГ из имени файла."""
+    match = re.search(r"(\d{2})\.(\d{2})(?:\.(\d{4}))?", name)
+    if not match:
+        return datetime.min
+    day, month = int(match.group(1)), int(match.group(2))
+    year = int(match.group(3)) if match.group(3) else datetime.now().year
+    try:
+        return datetime(year, month, day)
+    except ValueError:
+        return datetime.min
 
-function writeCache(data) {
-  const fm = FileManager.iCloud();
-  fm.writeString(getCachePath(), JSON.stringify(data, null, 2));
-}
 
-async function loadSchedule() {
-  const hasValidUrl =
-    SCHEDULE_URL &&
-    !SCHEDULE_URL.includes("<ваш-логин>") &&
-    !SCHEDULE_URL.includes("<ваш-репозиторий>");
+def get_latest_xlsx_download_url(public_url: str) -> tuple[str, str]:
+    resp = requests.get(
+        f"{API_RESOURCES}?{urlencode({'public_key': public_url, 'limit': 100})}",
+        timeout=20,
+    )
+    resp.raise_for_status()
+    items = resp.json().get("_embedded", {}).get("items", [])
 
-  if (hasValidUrl) {
-    try {
-      // Добавляем параметр времени, чтобы CDN не отдавал устаревшую версию
-      const bustUrl = `${SCHEDULE_URL}${SCHEDULE_URL.includes("?") ? "&" : "?"}t=${Date.now()}`;
-      const req = new Request(bustUrl);
-      req.timeoutInterval = 12;
-      const json = await req.loadJSON();
-      if (json && Array.isArray(json.lessons)) {
-        writeCache(json);
-        return json;
-      }
-    } catch (e) {
-      // Если сеть недоступна или файл ещё не собрался — переходим к кэшу
-    }
-  }
+    xlsx_files = [
+        item
+        for item in items
+        if item.get("type") == "file" and item.get("name", "").lower().endswith(".xlsx")
+    ]
+    if not xlsx_files:
+        raise RuntimeError("В публичной папке Яндекс.Диска не найдено .xlsx файлов")
 
-  return readCache() || FALLBACK_DATA;
-}
+    xlsx_files.sort(
+        key=lambda item: (extract_date_key(item.get("name", "")), item.get("modified", "")),
+        reverse=True,
+    )
+    latest = xlsx_files[0]
+    file_name = latest["name"]
+    file_path = latest["path"]
 
-function isEmptyLesson(subject) {
-  const s = (subject || "").trim().toLowerCase();
-  return !s || s === "—" || s === "-" || s.includes("окно") || s.includes("нет пары");
-}
+    dl_resp = requests.get(
+        f"{API_DOWNLOAD}?{urlencode({'public_key': public_url, 'path': file_path})}",
+        timeout=20,
+    )
+    dl_resp.raise_for_status()
+    return file_name, dl_resp.json()["href"]
 
-function buildWidget(data) {
-  const w = new ListWidget();
-  w.backgroundColor = new Color("#111318");
-  w.setPadding(12, 14, 12, 14);
 
-  // Шапка виджета
-  const top = w.addStack();
-  top.layoutHorizontally();
-  top.centerAlignContent();
+def parse_group_schedule(xlsx_bytes: bytes, group_name: str = GROUP_NAME) -> dict:
+    xls = pd.ExcelFile(BytesIO(xlsx_bytes))
+    sheet_name = xls.sheet_names[0]
+    df = pd.read_excel(BytesIO(xlsx_bytes), sheet_name=sheet_name, header=None)
 
-  const grp = top.addText(`🎓 ${data.group || "ЭС-41"}`);
-  grp.font = Font.boldSystemFont(14);
-  grp.textColor = new Color("#64D2FF");
+    title_line1 = str(df.iat[0, 0]).strip() if pd.notna(df.iat[0, 0]) else ""
+    title_line2 = str(df.iat[1, 0]).strip() if pd.notna(df.iat[1, 0]) else ""
+    title = f"{title_line2} ({title_line1})".strip(" ()")
 
-  top.addSpacer();
+    group_pos = None
+    for r in range(df.shape[0]):
+        for c in range(df.shape[1]):
+            val = df.iat[r, c]
+            if pd.notna(val) and str(val).strip().upper() == group_name.upper():
+                group_pos = (r, c)
+                break
+        if group_pos:
+            break
 
-  const titleTxt = top.addText(data.title || "");
-  titleTxt.font = Font.systemFont(10);
-  titleTxt.textColor = new Color("#9AA0AC");
-  titleTxt.lineLimit = 1;
+    if not group_pos:
+        raise ValueError(f"Группа {group_name} не найдена на листе {sheet_name}")
 
-  w.addSpacer(6);
+    g_row, g_col = group_pos
+    lessons = []
+    r = g_row + 1
+    while r + 1 < df.shape[0]:
+        row_labels = " ".join(str(x) for x in df.iloc[r, :3] if pd.notna(x))
+        if "группа" in row_labels.lower():
+            break
 
-  const allLessons = Array.isArray(data.lessons) ? data.lessons : [];
-  const activeLessons = allLessons.filter(l => !isEmptyLesson(l.subject));
-  const itemsToShow = activeLessons.length > 0 ? activeLessons : allLessons;
+        pair_num = df.iat[r, 0]
+        if pd.notna(pair_num):
+            try:
+                pair_idx = int(float(pair_num))
+            except ValueError:
+                r += 1
+                continue
 
-  if (itemsToShow.length === 0) {
-    const empty = w.addText("Нет данных о занятиях");
-    empty.font = Font.mediumSystemFont(12);
-    empty.textColor = new Color("#9AA0AC");
-    return w;
-  }
+            subj = df.iat[r, g_col]
+            room = df.iat[r, g_col + 2] if g_col + 2 < df.shape[1] else None
+            teacher = df.iat[r + 1, g_col]
 
-  const maxRows = config.widgetFamily === "small" ? 3 : 6;
+            lessons.append(
+                {
+                    "pair": pair_idx,
+                    "subject": str(subj).strip() if pd.notna(subj) else "Окно / нет пары",
+                    "room": str(room).strip() if pd.notna(room) else "",
+                    "teacher": str(teacher).strip() if pd.notna(teacher) else "",
+                }
+            )
+            r += 2
+        else:
+            r += 1
 
-  for (const l of itemsToShow.slice(0, maxRows)) {
-    const row = w.addStack();
-    row.layoutHorizontally();
-    row.centerAlignContent();
-
-    const pairLabel = row.addText(`${l.pair} пара`);
-    pairLabel.font = Font.monospacedSystemFont(10);
-    pairLabel.textColor = new Color("#A5B4FC");
-
-    row.addSpacer(6);
-
-    const col = row.addStack();
-    col.layoutVertically();
-
-    const subjText = isEmptyLesson(l.subject) ? "Нет пары" : l.subject;
-    const subj = col.addText(subjText);
-    subj.font = Font.semiboldSystemFont(11);
-    subj.textColor = isEmptyLesson(l.subject) ? new Color("#7B8190") : Color.white();
-    subj.lineLimit = 1;
-
-    const metaParts = [
-      l.room ? `Ауд. ${l.room}` : "",
-      l.teacher || ""
-    ].filter(Boolean);
-
-    if (metaParts.length > 0) {
-      const meta = col.addText(metaParts.join(" · "));
-      meta.font = Font.systemFont(9.5);
-      meta.textColor = new Color("#9AA0AC");
-      meta.lineLimit = 1;
+    return {
+        "title": title,
+        "group": group_name,
+        "updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+        "lessons": lessons,
     }
 
-    w.addSpacer(4);
-  }
 
-  // Подвал с источником / временем обновления
-  if (config.widgetFamily !== "small" && (data.source_file || data.updated_at)) {
-    w.addSpacer();
-    const footerParts = [
-      data.source_file ? `Файл: ${data.source_file}` : "",
-      data.updated_at ? `Обн.: ${data.updated_at}` : ""
-    ].filter(Boolean);
+def main() -> None:
+    file_name, download_url = get_latest_xlsx_download_url(PUBLIC_URL)
+    xlsx_bytes = requests.get(download_url, timeout=30).content
+    schedule = parse_group_schedule(xlsx_bytes, GROUP_NAME)
+    schedule["source_file"] = file_name
 
-    const footer = w.addText(footerParts.join(" · "));
-    footer.font = Font.systemFont(8.5);
-    footer.textColor = new Color("#666C7A");
-    footer.lineLimit = 1;
-  }
+    with open("es41_schedule.json", "w", encoding="utf-8") as f:
+        json.dump(schedule, f, ensure_ascii=False, indent=2)
 
-  return w;
-}
+    print(f"Обновлено из файла: {file_name}")
 
-const scheduleData = await loadSchedule();
-const widget = buildWidget(scheduleData);
 
-if (config.runsInWidget) {
-  Script.setWidget(widget);
-  Script.complete();
-} else {
-  if (config.widgetFamily === "small") {
-    await widget.presentSmall();
-  } else if (config.widgetFamily === "large") {
-    await widget.presentLarge();
-  } else {
-    await widget.presentMedium();
-  }
-}
+if __name__ == "__main__":
+    main()
 
